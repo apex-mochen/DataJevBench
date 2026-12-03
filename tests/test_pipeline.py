@@ -141,6 +141,68 @@ class PipelineTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_evaluation(self.assets, run_dir, lambda _: {"answer": "A"}, self.identity, resume=True)
 
+    def test_resume_repairs_partial_utf8_result_and_retains_committed_attempt(self):
+        run_dir = self.root / "interrupted"
+        log = run_dir / "results.jsonl"
+
+        def interrupted(request):
+            if request["id"] == "two":
+                raise KeyboardInterrupt
+            return {"answer": "A"}
+
+        with self.assertRaises(KeyboardInterrupt):
+            run_evaluation(self.assets, run_dir, interrupted, self.identity)
+        committed = log.read_bytes()
+        partial = b'{"id":"two","error":"\xe4\xb8'
+        log.write_bytes(committed + partial)
+        with self.assertRaises(ValueError):
+            score_run(self.assets, run_dir)
+
+        seen = []
+
+        def resumed(request):
+            seen.append(request["id"])
+            return {"answer": "B"}
+
+        result = run_evaluation(self.assets, run_dir, resumed, self.identity, resume=True)
+        self.assertEqual(result["discarded_partial_result_bytes"], len(partial))
+        self.assertEqual(seen, ["two"])
+        self.assertTrue(log.read_bytes().startswith(committed))
+        self.assertEqual(score_run(self.assets, run_dir)["overall"]["accuracy"], 1.0)
+
+    def test_resume_preserves_valid_result_without_final_newline(self):
+        run_dir = self.root / "unterminated"
+        log = run_dir / "results.jsonl"
+
+        def interrupted(request):
+            if request["id"] == "two":
+                raise KeyboardInterrupt
+            return {"answer": "A"}
+
+        with self.assertRaises(KeyboardInterrupt):
+            run_evaluation(self.assets, run_dir, interrupted, self.identity)
+        committed = log.read_bytes().rstrip(b"\r\n")
+        log.write_bytes(committed)
+        result = run_evaluation(self.assets, run_dir, lambda _: {"answer": "B"}, self.identity, resume=True)
+        self.assertNotIn("discarded_partial_result_bytes", result)
+        self.assertTrue(log.read_bytes().startswith(committed))
+        self.assertEqual(score_run(self.assets, run_dir)["overall"]["accuracy"], 1.0)
+
+    def test_resume_does_not_repair_a_framed_error_or_wrong_request_digest(self):
+        run_dir = self.root / "invalid"
+        log = run_dir / "results.jsonl"
+        run_evaluation(self.assets, run_dir, lambda _: {"answer": "A"}, self.identity)
+        committed = log.read_bytes()
+        finished = json.loads(committed.splitlines()[0])
+        finished["input_sha256"] = "0" * 64
+        for invalid, error in ((committed + b'{"id":\n', "invalid JSON"),
+                               (json.dumps(finished).encode() + b'\n{"id":', "Request hash differs")):
+            with self.subTest(error=error):
+                log.write_bytes(invalid)
+                with self.assertRaisesRegex(ValueError, error):
+                    run_evaluation(self.assets, run_dir, lambda _: self.fail("engine called"), self.identity, resume=True)
+                self.assertEqual(log.read_bytes(), invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

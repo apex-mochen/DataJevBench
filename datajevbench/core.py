@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import json
 import math
+import os
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -146,16 +147,50 @@ def load_engine(spec: str, options: dict):
 
 
 def latest_events(path: Path, known_ids: set[str]) -> dict[str, dict]:
+    return _index_events(read_jsonl(path) if path.exists() else (), known_ids)
+
+
+def _index_events(events, known_ids: set[str]) -> dict[str, dict]:
     latest = {}
-    if path.exists():
-        for event in read_jsonl(path):
-            iid = event.get("id")
-            if iid not in known_ids or event.get("status") not in {"ok", "error"}:
-                raise ValueError("Run log contains an unknown id or status")
-            if event.get("attempt") != (latest.get(iid, {}).get("attempt", 0) + 1):
-                raise ValueError(f"Run log attempt sequence invalid for {iid}")
-            latest[iid] = event
+    for event in events:
+        iid = event.get("id")
+        if iid not in known_ids or event.get("status") not in {"ok", "error"}:
+            raise ValueError("Run log contains an unknown id or status")
+        if event.get("attempt") != (latest.get(iid, {}).get("attempt", 0) + 1):
+            raise ValueError(f"Run log attempt sequence invalid for {iid}")
+        latest[iid] = event
     return latest
+
+
+def _read_resume_log(stream, path: Path, requests: dict[str, dict]):
+    """Read the journal before deciding whether its final bytes are appendable."""
+    stream.seek(0)
+    bad_tail = 0
+    needs_newline = False
+
+    def records():
+        nonlocal bad_tail, needs_newline
+        for line_no, raw in enumerate(stream, 1):
+            needs_newline = not raw.endswith(b"\n")
+            try:
+                line = raw.decode("utf-8")
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if needs_newline:
+                    bad_tail = len(raw)
+                    return
+                raise ValueError(f"{path}:{line_no}: invalid JSON") from exc
+            if not isinstance(event, dict):
+                raise ValueError(f"{path}:{line_no}: expected object")
+            request = requests.get(event.get("id"))
+            if request is not None and event.get("input_sha256") != json_hash(request):
+                raise ValueError(f"Request hash differs for {event['id']}")
+            yield event
+
+    latest = _index_events(records(), set(requests))
+    return latest, bad_tail, needs_newline
 
 
 def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool = False,
@@ -179,17 +214,26 @@ def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool
     else:
         write_json(metadata_path, metadata)
     selected = assets["inputs"] if limit is None else assets["inputs"][:limit]
-    known_ids = {request["id"] for request in selected}
-    latest = latest_events(results_path, known_ids)
-    pinned = [event["raw_output"]["_service_identity"] for event in latest.values()
-              if event["status"] == "ok" and isinstance(event.get("raw_output"), dict)
-              and "_service_identity" in event["raw_output"]]
-    if pinned:
-        if len({json_hash(value) for value in pinned}) != 1:
-            raise ValueError("Run log contains multiple service identities")
-        if hasattr(engine, "bind_identity"):
-            engine.bind_identity(pinned[0])
-    with results_path.open("a", encoding="utf-8") as stream:
+    requests = {request["id"]: request for request in selected}
+    newline = os.linesep.encode("ascii")
+    with results_path.open("a+b") as stream:
+        latest, bad_tail, needs_newline = (
+            _read_resume_log(stream, results_path, requests) if resume else ({}, 0, False)
+        )
+        pinned = [event["raw_output"]["_service_identity"] for event in latest.values()
+                  if event["status"] == "ok" and isinstance(event.get("raw_output"), dict)
+                  and "_service_identity" in event["raw_output"]]
+        if pinned:
+            if len({json_hash(value) for value in pinned}) != 1:
+                raise ValueError("Run log contains multiple service identities")
+            if hasattr(engine, "bind_identity"):
+                engine.bind_identity(pinned[0])
+        if bad_tail:
+            stream.truncate(stream.tell() - bad_tail)
+        elif needs_newline:
+            stream.write(newline)
+        if bad_tail or needs_newline:
+            stream.flush()
         for request in selected:
             iid = request["id"]
             if latest.get(iid, {}).get("status") == "ok":
@@ -212,13 +256,16 @@ def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool
                     event["fatal"] = True
             event["wall_ms"] = round((time.perf_counter() - start) * 1000, 3)
             event["completed_utc"] = datetime.now(timezone.utc).isoformat()
-            stream.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n")
+            stream.write(json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8") + newline)
             stream.flush()
             latest[iid] = event
             if critical_error is not None:
                 raise critical_error
-    return {"attempted": len(latest), "valid": sum(event["status"] == "ok" for event in latest.values()),
-            "total": len(selected), "results": str(results_path)}
+    result = {"attempted": len(latest), "valid": sum(event["status"] == "ok" for event in latest.values()),
+              "total": len(selected), "results": str(results_path)}
+    if bad_tail:
+        result["discarded_partial_result_bytes"] = bad_tail
+    return result
 
 
 def score_run(assets: dict, run_dir: Path, write: bool = True) -> dict:
