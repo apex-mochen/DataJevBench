@@ -143,6 +143,39 @@ class PipelineTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_evaluation(self.assets, run_dir, lambda _: {"answer": "A"}, self.identity, resume=True)
 
+    def test_resume_checks_saved_prediction_before_retrying(self):
+        run_dir = self.root / "inconsistent-run"
+        log = run_dir / "results.jsonl"
+
+        def interrupted(request):
+            if request["id"] == "two":
+                raise KeyboardInterrupt
+            return {"answer": "A"}
+
+        with self.assertRaises(KeyboardInterrupt):
+            run_evaluation(self.assets, run_dir, interrupted, self.identity)
+        event = json.loads(log.read_bytes())
+        event["prediction"]["answer"] = "B"
+        original = json.dumps(event).encode() + b'\n{"id":"two"'
+        log.write_bytes(original)
+
+        with self.assertRaisesRegex(ValueError, "Saved prediction differs"):
+            run_evaluation(self.assets, run_dir, lambda request: self.fail(request["id"]), self.identity, resume=True)
+        self.assertEqual(log.read_bytes(), original)
+
+    def test_score_rejects_records_outside_the_diagnostic_limit(self):
+        run_dir = self.root / "mixed-diagnostic-run"
+        run_evaluation(self.assets, run_dir, lambda _: {"answer": "A"}, self.identity)
+        environment = run_dir / "environment.json"
+        metadata = read_json(environment)
+        metadata["limit"] = 1
+        environment.write_text(json.dumps(metadata), encoding="utf-8")
+
+        for write in (True, False):
+            with self.subTest(write=write), self.assertRaisesRegex(ValueError, "unknown id or status"):
+                score_run(self.assets, run_dir, write=write)
+        self.assertFalse((run_dir / "scores.json").exists())
+
     def test_resume_repairs_partial_utf8_result_and_retains_committed_attempt(self):
         run_dir = self.root / "interrupted"
         log = run_dir / "results.jsonl"

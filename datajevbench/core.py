@@ -220,12 +220,16 @@ def _run_directory_lock(directory: Path):
         yield
 
 
-def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool = False,
-                   limit: int | None = None) -> dict:
+def _validate_limit(limit: int | None, task_count: int) -> None:
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("limit must be a positive integer")
-    if limit is not None and limit >= len(assets["inputs"]):
+    if limit is not None and limit >= task_count:
         raise ValueError("Diagnostic limit must be smaller than the full task set")
+
+
+def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool = False,
+                   limit: int | None = None) -> dict:
+    _validate_limit(limit, len(assets["inputs"]))
     out.mkdir(parents=True, exist_ok=True)
     with _run_directory_lock(out):
         return _run_evaluation(assets, out, engine, identity, resume, limit)
@@ -253,6 +257,8 @@ def _run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: boo
         latest, bad_tail, needs_newline = (
             _read_resume_log(stream, results_path, requests) if resume else ({}, 0, False)
         )
+        if latest:
+            _verify_predictions(latest, requests, identity, engine=engine)
         pinned = [event["raw_output"]["_service_identity"] for event in latest.values()
                   if event["status"] == "ok" and isinstance(event.get("raw_output"), dict)
                   and "_service_identity" in event["raw_output"]]
@@ -317,7 +323,9 @@ def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
     for field in ("dataset_sha256", "inputs_sha256", "scorer_sha256"):
         if metadata.get(field) != assets[field]:
             raise ValueError(f"Run {field} differs from verified release")
-    requests = {row["id"]: row for row in assets["inputs"]}
+    limit = metadata.get("limit")
+    _validate_limit(limit, len(assets["inputs"]))
+    requests = {row["id"]: row for row in assets["inputs"][:limit]}
     if write:
         latest = latest_events(results_path, set(requests))
         results_sha256 = sha256(results_path)
@@ -327,10 +335,36 @@ def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
         with io.StringIO(results_bytes.decode("utf-8"), newline=None) as snapshot:
             latest = _index_events(_jsonl_rows(snapshot, results_path), set(requests))
         results_sha256 = hashlib.sha256(results_bytes).hexdigest()
+    predictions, service_identities = _verify_predictions(latest, requests, metadata["identity"])
+    tasks = assets["tasks"]
+    overall = score_predictions(tasks, predictions)
+    by_subset = {}
+    for subset in sorted(assets["manifest"]["by_subset"]):
+        rows = [task for task in tasks if task["provenance"]["subset"] == subset]
+        ids = {task["id"] for task in rows}
+        by_subset[subset] = score_predictions(rows, [p for p in predictions if p["id"] in ids])
+    result = {"schema": "datajevbench.scores.v1", "release": RELEASE_VERSION,
+              "dataset_sha256": assets["dataset_sha256"], "inputs_sha256": assets["inputs_sha256"],
+              "scorer_sha256": assets["scorer_sha256"], "environment_sha256": hashlib.sha256(metadata_bytes).hexdigest(),
+              "results_sha256": results_sha256, "identity": metadata["identity"],
+              "complete": len(latest) == len(assets["inputs"]), "attempted": len(latest),
+              "errors": sum(event["status"] == "error" for event in latest.values()),
+              "fatal_errors": sum(bool(event.get("fatal")) for event in latest.values()),
+              "overall": overall, "by_subset": by_subset}
+    if service_identities:
+        result["service_identity"] = service_identities[0]
+    if write:
+        write_json(run_dir / "scores.json", result)
+    return result
+
+
+def _verify_predictions(latest: dict[str, dict], requests: dict[str, dict],
+                        identity: dict, *, engine=None) -> tuple[list[dict], list[dict]]:
+    """Replay committed predictions before spending more inference or aggregating scores."""
     predictions = []
     service_identities = []
-    http_run = metadata["identity"].get("engine") == "datajevbench.engines:create_http"
-    predict_run = metadata["identity"].get("engine") == "datajevbench.predict:create_predict"
+    http_run = identity.get("engine") == "datajevbench.engines:create_http"
+    predict_run = identity.get("engine") == "datajevbench.predict:create_predict"
     for iid, event in latest.items():
         if event.get("input_sha256") != json_hash(requests[iid]):
             raise ValueError(f"Request hash differs for {iid}")
@@ -347,11 +381,18 @@ def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
                 for field in ("answer", "probabilities", "_service_identity"):
                     if replayed.get(field) != raw_output.get(field):
                         raise ValueError(f"HTTP normalization differs from saved raw response: {iid}")
-                options = metadata["identity"]["engine_options"]
+                options = identity.get("engine_options") or {}
+                model_id = options.get("model_id")
                 pins = options.get("expected_returned_models")
+                if model_id is None and isinstance(engine, SystemOneHTTP):
+                    # Programmatic callers may supply the engine configuration directly.
+                    model_id = engine.model_id
+                    pins = engine.expected_returned_models
+                if not model_id:
+                    raise ValueError("HTTP run is missing the configured request model")
                 if pins and service_identity["model"] not in pins:
                     raise ValueError(f"HTTP returned model differs from configured pins: {iid}")
-                wire = SystemOneHTTP.wire_payload(requests[iid], options["model_id"])
+                wire = SystemOneHTTP.wire_payload(requests[iid], model_id)
                 request_bytes = json.dumps(wire, ensure_ascii=False, separators=(",", ":"),
                                            allow_nan=False).encode()
                 if raw_output.get("_http_receipt", {}).get("request_sha256") != hashlib.sha256(request_bytes).hexdigest():
@@ -368,23 +409,4 @@ def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
             predictions.append(prediction)
     if len({json_hash(value) for value in service_identities}) > 1:
         raise ValueError("HTTP results contain multiple service identities")
-    tasks = assets["tasks"]
-    overall = score_predictions(tasks, predictions)
-    by_subset = {}
-    for subset in sorted(assets["manifest"]["by_subset"]):
-        rows = [task for task in tasks if task["provenance"]["subset"] == subset]
-        ids = {task["id"] for task in rows}
-        by_subset[subset] = score_predictions(rows, [p for p in predictions if p["id"] in ids])
-    result = {"schema": "datajevbench.scores.v1", "release": RELEASE_VERSION,
-              "dataset_sha256": assets["dataset_sha256"], "inputs_sha256": assets["inputs_sha256"],
-              "scorer_sha256": assets["scorer_sha256"], "environment_sha256": hashlib.sha256(metadata_bytes).hexdigest(),
-              "results_sha256": results_sha256, "identity": metadata["identity"],
-              "complete": len(latest) == len(requests), "attempted": len(latest),
-              "errors": sum(event["status"] == "error" for event in latest.values()),
-              "fatal_errors": sum(bool(event.get("fatal")) for event in latest.values()),
-              "overall": overall, "by_subset": by_subset}
-    if service_identities:
-        result["service_identity"] = service_identities[0]
-    if write:
-        write_json(run_dir / "scores.json", result)
-    return result
+    return predictions, service_identities

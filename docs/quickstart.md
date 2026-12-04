@@ -73,6 +73,10 @@ the second command exits with a run-in-use error. Once the owner exits, you
 can retry with the original arguments. The `.run.lock` file can stay in the
 directory across runs.
 
+Resume verifies predictions it will reuse against the original recorded model output
+before repairing the journal or sending any pending requests. Scoring checks
+that the journal contains only the task IDs allowed by the original run limit.
+
 ## Check the repository without model access
 
 ```bash
