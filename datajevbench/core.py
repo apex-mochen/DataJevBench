@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import importlib
+import io
 import json
 import math
 import os
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,18 +53,21 @@ def read_json(path: Path):
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    rows = []
     with path.open(encoding="utf-8") as stream:
-        for line_no, line in enumerate(stream, 1):
-            if line.strip():
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"{path}:{line_no}: invalid JSON") from exc
-                if not isinstance(row, dict):
-                    raise ValueError(f"{path}:{line_no}: expected object")
-                rows.append(row)
-    return rows
+        return list(_jsonl_rows(stream, path))
+
+
+def _jsonl_rows(stream, path: Path):
+    for line_no, line in enumerate(stream, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{line_no}: invalid JSON") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{line_no}: expected object")
+        yield row
 
 
 def write_json(path: Path, value: object) -> None:
@@ -193,6 +199,27 @@ def _read_resume_log(stream, path: Path, requests: dict[str, dict]):
     return latest, bad_tail, needs_newline
 
 
+@contextmanager
+def _run_directory_lock(directory: Path):
+    # Keep the same file after closing so another process cannot lock an old inode.
+    with (directory / ".run.lock").open("a+b") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                raise ValueError(f"Run directory is already in use: {directory}") from exc
+            raise
+        yield
+
+
 def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool = False,
                    limit: int | None = None) -> dict:
     if limit is not None and (type(limit) is not int or limit < 1):
@@ -200,6 +227,12 @@ def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool
     if limit is not None and limit >= len(assets["inputs"]):
         raise ValueError("Diagnostic limit must be smaller than the full task set")
     out.mkdir(parents=True, exist_ok=True)
+    with _run_directory_lock(out):
+        return _run_evaluation(assets, out, engine, identity, resume, limit)
+
+
+def _run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool,
+                    limit: int | None) -> dict:
     metadata_path, results_path = out / "environment.json", out / "results.jsonl"
     metadata = {"schema": "datajevbench.run.v1", "release": RELEASE_VERSION,
                 "dataset_sha256": assets["dataset_sha256"], "inputs_sha256": assets["inputs_sha256"],
@@ -269,15 +302,31 @@ def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool
 
 
 def score_run(assets: dict, run_dir: Path, write: bool = True) -> dict:
+    if write:
+        with _run_directory_lock(run_dir):
+            return _score_run(assets, run_dir, write=True)
+    return _score_run(assets, run_dir, write=False)
+
+
+def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
     metadata_path, results_path = run_dir / "environment.json", run_dir / "results.jsonl"
-    metadata = read_json(metadata_path)
+    metadata_bytes = metadata_path.read_bytes()
+    metadata = json.loads(metadata_bytes.decode("utf-8"))
     if metadata.get("schema") != "datajevbench.run.v1" or metadata.get("release") != RELEASE_VERSION:
         raise ValueError("Unsupported run metadata")
     for field in ("dataset_sha256", "inputs_sha256", "scorer_sha256"):
         if metadata.get(field) != assets[field]:
             raise ValueError(f"Run {field} differs from verified release")
     requests = {row["id"]: row for row in assets["inputs"]}
-    latest = latest_events(results_path, set(requests))
+    if write:
+        latest = latest_events(results_path, set(requests))
+        results_sha256 = sha256(results_path)
+    else:
+        # Hash the exact read-only snapshot even if another process appends later.
+        results_bytes = results_path.read_bytes()
+        with io.StringIO(results_bytes.decode("utf-8"), newline=None) as snapshot:
+            latest = _index_events(_jsonl_rows(snapshot, results_path), set(requests))
+        results_sha256 = hashlib.sha256(results_bytes).hexdigest()
     predictions = []
     service_identities = []
     http_run = metadata["identity"].get("engine") == "datajevbench.engines:create_http"
@@ -328,8 +377,8 @@ def score_run(assets: dict, run_dir: Path, write: bool = True) -> dict:
         by_subset[subset] = score_predictions(rows, [p for p in predictions if p["id"] in ids])
     result = {"schema": "datajevbench.scores.v1", "release": RELEASE_VERSION,
               "dataset_sha256": assets["dataset_sha256"], "inputs_sha256": assets["inputs_sha256"],
-              "scorer_sha256": assets["scorer_sha256"], "environment_sha256": sha256(metadata_path),
-              "results_sha256": sha256(results_path), "identity": metadata["identity"],
+              "scorer_sha256": assets["scorer_sha256"], "environment_sha256": hashlib.sha256(metadata_bytes).hexdigest(),
+              "results_sha256": results_sha256, "identity": metadata["identity"],
               "complete": len(latest) == len(requests), "attempted": len(latest),
               "errors": sum(event["status"] == "error" for event in latest.values()),
               "fatal_errors": sum(bool(event.get("fatal")) for event in latest.values()),

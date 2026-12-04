@@ -4,8 +4,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from datajevbench.core import CriticalInferenceError, read_json, run_evaluation, score_run, sha256, validate_response, verify_assets
+from datajevbench.contract_v05 import score_predictions
 
 
 def task(iid, expected, subset):
@@ -202,6 +204,41 @@ class PipelineTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     run_evaluation(self.assets, run_dir, lambda _: self.fail("engine called"), self.identity, resume=True)
                 self.assertEqual(log.read_bytes(), invalid)
+
+    def test_active_writer_rejects_another_run_or_score(self):
+        run_dir = self.root / "active"
+        checked = []
+
+        def engine(request):
+            if not checked:
+                with self.assertRaisesRegex(ValueError, "Run directory is already in use"):
+                    run_evaluation(self.assets, run_dir, lambda _: self.fail("duplicate request"),
+                                   self.identity, resume=True)
+                with self.assertRaisesRegex(ValueError, "Run directory is already in use"):
+                    score_run(self.assets, run_dir)
+                checked.append(True)
+            return {"answer": "A"}
+
+        self.assertEqual(run_evaluation(self.assets, run_dir, engine, self.identity)["valid"], 2)
+        self.assertEqual(checked, [True])
+        self.assertTrue(score_run(self.assets, run_dir)["complete"])
+
+    def test_read_only_score_hashes_its_snapshot(self):
+        run_dir = self.root / "read-only"
+        run_evaluation(self.assets, run_dir, lambda _: {"answer": "A"}, self.identity, limit=1)
+        results = run_dir / "results.jsonl"
+        previous_sha = sha256(results)
+
+        def score_while_appending(*args):
+            with results.open("ab") as stream:
+                stream.write(b"\n")
+            return score_predictions(*args)
+
+        with patch("datajevbench.core.score_predictions", side_effect=score_while_appending):
+            report = score_run(self.assets, run_dir, write=False)
+        self.assertEqual(report["results_sha256"], previous_sha)
+        self.assertNotEqual(report["results_sha256"], sha256(results))
+        self.assertFalse((run_dir / "scores.json").exists())
 
 
 if __name__ == "__main__":
