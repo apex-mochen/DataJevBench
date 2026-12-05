@@ -12,6 +12,7 @@ import math
 import os
 import time
 from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -233,27 +234,30 @@ def _validate_limit(limit: int | None, task_count: int) -> None:
 
 
 def run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool = False,
-                   limit: int | None = None) -> dict:
+                   limit: int | None = None, *, prepare_engine: Callable[[], None] | None = None) -> dict:
     _validate_limit(limit, len(assets["inputs"]))
     out.mkdir(parents=True, exist_ok=True)
     with _run_directory_lock(out):
-        return _run_evaluation(assets, out, engine, identity, resume, limit)
+        return _run_evaluation(assets, out, engine, identity, resume, limit, prepare_engine)
 
 
 def _run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: bool,
-                    limit: int | None) -> dict:
+                    limit: int | None, prepare_engine) -> dict:
     metadata_path, results_path = out / "environment.json", out / "results.jsonl"
     metadata = {"schema": "datajevbench.run.v1", "release": RELEASE_VERSION,
                 "dataset_sha256": assets["dataset_sha256"], "inputs_sha256": assets["inputs_sha256"],
                 "scorer_sha256": assets["scorer_sha256"], "identity": identity}
     if limit is not None:
         metadata["limit"] = limit
-    if metadata_path.exists():
+    existing_run = metadata_path.exists()
+    if existing_run:
         if not resume or read_json(metadata_path) != metadata:
             raise ValueError("Run directory exists; use --resume with identical identity and assets")
     elif results_path.exists():
         raise ValueError("Run log exists without environment.json")
     else:
+        if prepare_engine is not None:
+            prepare_engine()
         write_json(metadata_path, metadata)
     selected = assets["inputs"] if limit is None else assets["inputs"][:limit]
     requests = {request["id"]: request for request in selected}
@@ -273,16 +277,17 @@ def _run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: boo
                 raise ValueError("Run log contains multiple service identities")
             if hasattr(engine, "bind_identity"):
                 engine.bind_identity(pinned[0])
+        pending = [request for request in selected if latest.get(request["id"], {}).get("status") != "ok"]
+        if existing_run and pending and prepare_engine is not None:
+            prepare_engine()
         if bad_tail:
             stream.truncate(stream.tell() - bad_tail)
         elif needs_newline:
             stream.write(newline)
         if bad_tail or needs_newline:
             stream.flush()
-        for request in selected:
+        for request in pending:
             iid = request["id"]
-            if latest.get(iid, {}).get("status") == "ok":
-                continue
             start = time.perf_counter()
             event = {"id": iid, "attempt": latest.get(iid, {}).get("attempt", 0) + 1,
                      "input_sha256": request_hashes[iid], "started_utc": datetime.now(timezone.utc).isoformat()}
