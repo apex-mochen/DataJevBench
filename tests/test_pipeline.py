@@ -176,6 +176,57 @@ class PipelineTest(unittest.TestCase):
                 score_run(self.assets, run_dir, write=write)
         self.assertFalse((run_dir / "scores.json").exists())
 
+    def test_resume_and_score_reject_attempts_after_success(self):
+        run_dir = self.root / "duplicate-confirmed-result"
+        log = run_dir / "results.jsonl"
+        run_evaluation(self.assets, run_dir, lambda _: {"answer": "A"}, self.identity)
+        committed = log.read_bytes()
+        previous = json.loads(committed.splitlines()[0])
+        for status in ("ok", "error"):
+            with self.subTest(status=status):
+                extra = {**previous, "attempt": 2, "status": status}
+                if status == "error":
+                    extra.pop("prediction")
+                    extra.pop("raw_output")
+                    extra["error"] = "result imported from another journal"
+                invalid = committed + json.dumps(extra).encode() + b"\n"
+                log.write_bytes(invalid)
+                for write in (True, False):
+                    with self.assertRaisesRegex(ValueError, "after success"):
+                        score_run(self.assets, run_dir, write=write)
+                with self.assertRaisesRegex(ValueError, "after success"):
+                    run_evaluation(self.assets, run_dir, lambda _: self.fail("engine called"),
+                                   self.identity, resume=True)
+                self.assertEqual(log.read_bytes(), invalid)
+                self.assertFalse((run_dir / "scores.json").exists())
+
+    def test_score_checks_request_hash_of_superseded_attempts(self):
+        run_dir = self.root / "mismatched-retry-history"
+        log = run_dir / "results.jsonl"
+        visited = set()
+
+        def retry(request):
+            if request["id"] not in visited:
+                visited.add(request["id"])
+                raise RuntimeError("retry required")
+            return {"answer": "A"}
+
+        run_evaluation(self.assets, run_dir, retry, self.identity)
+        run_evaluation(self.assets, run_dir, retry, self.identity, resume=True)
+        self.assertEqual(score_run(self.assets, run_dir)["overall"]["valid"], 2)
+        scores = run_dir / "scores.json"
+        prior_scores = scores.read_bytes()
+        rows = log.read_bytes().splitlines(keepends=True)
+        first = json.loads(rows[0])
+        first["input_sha256"] = "0" * 64
+        invalid = json.dumps(first).encode() + b"\n" + b"".join(rows[1:])
+        log.write_bytes(invalid)
+        for write in (True, False):
+            with self.subTest(write=write), self.assertRaisesRegex(ValueError, "Request hash differs"):
+                score_run(self.assets, run_dir, write=write)
+        self.assertEqual(scores.read_bytes(), prior_scores)
+        self.assertEqual(log.read_bytes(), invalid)
+
     def test_resume_repairs_partial_utf8_result_and_retains_committed_attempt(self):
         run_dir = self.root / "interrupted"
         log = run_dir / "results.jsonl"

@@ -152,23 +152,31 @@ def load_engine(spec: str, options: dict):
     return engine
 
 
-def latest_events(path: Path, known_ids: set[str]) -> dict[str, dict]:
-    return _index_events(read_jsonl(path) if path.exists() else (), known_ids)
+def latest_events(path: Path, known_ids: set[str], *,
+                  request_hashes: dict[str, str] | None = None) -> dict[str, dict]:
+    return _index_events(read_jsonl(path) if path.exists() else (), known_ids, request_hashes)
 
 
-def _index_events(events, known_ids: set[str]) -> dict[str, dict]:
+def _index_events(events, known_ids: set[str],
+                  request_hashes: dict[str, str] | None = None) -> dict[str, dict]:
     latest = {}
     for event in events:
         iid = event.get("id")
         if iid not in known_ids or event.get("status") not in {"ok", "error"}:
             raise ValueError("Run log contains an unknown id or status")
-        if event.get("attempt") != (latest.get(iid, {}).get("attempt", 0) + 1):
+        if request_hashes is not None and event.get("input_sha256") != request_hashes[iid]:
+            raise ValueError(f"Request hash differs for {iid}")
+        previous = latest.get(iid, {})
+        attempt = event.get("attempt")
+        if type(attempt) is not int or attempt != previous.get("attempt", 0) + 1:
             raise ValueError(f"Run log attempt sequence invalid for {iid}")
+        if previous.get("status") == "ok":
+            raise ValueError(f"Run log contains an attempt after success for {iid}")
         latest[iid] = event
     return latest
 
 
-def _read_resume_log(stream, path: Path, requests: dict[str, dict]):
+def _read_resume_log(stream, path: Path, request_hashes: dict[str, str]):
     """Read the journal before deciding whether its final bytes are appendable."""
     stream.seek(0)
     bad_tail = 0
@@ -190,12 +198,9 @@ def _read_resume_log(stream, path: Path, requests: dict[str, dict]):
                 raise ValueError(f"{path}:{line_no}: invalid JSON") from exc
             if not isinstance(event, dict):
                 raise ValueError(f"{path}:{line_no}: expected object")
-            request = requests.get(event.get("id"))
-            if request is not None and event.get("input_sha256") != json_hash(request):
-                raise ValueError(f"Request hash differs for {event['id']}")
             yield event
 
-    latest = _index_events(records(), set(requests))
+    latest = _index_events(records(), set(request_hashes), request_hashes)
     return latest, bad_tail, needs_newline
 
 
@@ -252,10 +257,11 @@ def _run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: boo
         write_json(metadata_path, metadata)
     selected = assets["inputs"] if limit is None else assets["inputs"][:limit]
     requests = {request["id"]: request for request in selected}
+    request_hashes = {iid: json_hash(request) for iid, request in requests.items()}
     newline = os.linesep.encode("ascii")
     with results_path.open("a+b") as stream:
         latest, bad_tail, needs_newline = (
-            _read_resume_log(stream, results_path, requests) if resume else ({}, 0, False)
+            _read_resume_log(stream, results_path, request_hashes) if resume else ({}, 0, False)
         )
         if latest:
             _verify_predictions(latest, requests, identity, engine=engine)
@@ -279,7 +285,7 @@ def _run_evaluation(assets: dict, out: Path, engine, identity: dict, resume: boo
                 continue
             start = time.perf_counter()
             event = {"id": iid, "attempt": latest.get(iid, {}).get("attempt", 0) + 1,
-                     "input_sha256": json_hash(request), "started_utc": datetime.now(timezone.utc).isoformat()}
+                     "input_sha256": request_hashes[iid], "started_utc": datetime.now(timezone.utc).isoformat()}
             critical_error = None
             try:
                 output = engine(copy.deepcopy(request))
@@ -326,14 +332,15 @@ def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
     limit = metadata.get("limit")
     _validate_limit(limit, len(assets["inputs"]))
     requests = {row["id"]: row for row in assets["inputs"][:limit]}
+    request_hashes = {iid: json_hash(request) for iid, request in requests.items()}
     if write:
-        latest = latest_events(results_path, set(requests))
+        latest = latest_events(results_path, set(requests), request_hashes=request_hashes)
         results_sha256 = sha256(results_path)
     else:
         # Hash the exact read-only snapshot even if another process appends later.
         results_bytes = results_path.read_bytes()
         with io.StringIO(results_bytes.decode("utf-8"), newline=None) as snapshot:
-            latest = _index_events(_jsonl_rows(snapshot, results_path), set(requests))
+            latest = _index_events(_jsonl_rows(snapshot, results_path), set(requests), request_hashes)
         results_sha256 = hashlib.sha256(results_bytes).hexdigest()
     predictions, service_identities = _verify_predictions(latest, requests, metadata["identity"])
     tasks = assets["tasks"]
@@ -366,8 +373,6 @@ def _verify_predictions(latest: dict[str, dict], requests: dict[str, dict],
     http_run = identity.get("engine") == "datajevbench.engines:create_http"
     predict_run = identity.get("engine") == "datajevbench.predict:create_predict"
     for iid, event in latest.items():
-        if event.get("input_sha256") != json_hash(requests[iid]):
-            raise ValueError(f"Request hash differs for {iid}")
         if event["status"] == "ok":
             raw_output = event.get("raw_output")
             if not isinstance(raw_output, dict):
