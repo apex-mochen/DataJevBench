@@ -324,6 +324,44 @@ class PipelineTest(unittest.TestCase):
         self.assertNotEqual(report["results_sha256"], sha256(results))
         self.assertFalse((run_dir / "scores.json").exists())
 
+    def test_streamed_score_preserves_exact_journal_bytes(self):
+        run_dir = self.root / "mixed-newlines"
+        run_evaluation(self.assets, run_dir, lambda _: {"answer": "A", "trace": "算" * 8192}, self.identity)
+        results = run_dir / "results.jsonl"
+        rows = results.read_bytes().splitlines()
+        results.write_bytes(b"\r".join((rows[0], b"\t", rows[1])) + b"\r\n")
+        previous_sha = sha256(results)
+        read_only = score_run(self.assets, run_dir, write=False)
+        persisted = score_run(self.assets, run_dir)
+        self.assertEqual(read_only, persisted)
+        self.assertEqual(persisted["results_sha256"], previous_sha)
+        self.assertEqual(persisted["overall"]["valid"], 2)
+
+    def test_read_only_score_excludes_appends_during_validation(self):
+        from datajevbench.core import _verify_predictions
+
+        run_dir = self.root / "append-during-score"
+        run_evaluation(self.assets, run_dir, lambda _: {"answer": "A", "trace": "x" * 32768}, self.identity)
+        results = run_dir / "results.jsonl"
+        previous_sha = sha256(results)
+        appended = False
+
+        def validate_then_append(*args, **kwargs):
+            nonlocal appended
+            if not appended:
+                with results.open("ab") as stream:
+                    stream.write(b'{"id":"unknown"}\n')
+                appended = True
+            return _verify_predictions(*args, **kwargs)
+
+        with patch("datajevbench.core._verify_predictions", side_effect=validate_then_append):
+            report = score_run(self.assets, run_dir, write=False)
+        self.assertTrue(appended)
+        self.assertEqual(report["results_sha256"], previous_sha)
+        self.assertEqual(report["overall"]["valid"], 2)
+        with self.assertRaisesRegex(ValueError, "unknown id or status"):
+            score_run(self.assets, run_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

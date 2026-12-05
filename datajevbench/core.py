@@ -159,7 +159,8 @@ def latest_events(path: Path, known_ids: set[str], *,
 
 
 def _index_events(events, known_ids: set[str],
-                  request_hashes: dict[str, str] | None = None) -> dict[str, dict]:
+                  request_hashes: dict[str, str] | None = None, *,
+                  retain: Callable[[dict], dict] | None = None) -> dict[str, dict]:
     latest = {}
     for event in events:
         iid = event.get("id")
@@ -173,8 +174,53 @@ def _index_events(events, known_ids: set[str],
             raise ValueError(f"Run log attempt sequence invalid for {iid}")
         if previous.get("status") == "ok":
             raise ValueError(f"Run log contains an attempt after success for {iid}")
-        latest[iid] = event
+        latest[iid] = retain(event) if retain is not None else event
     return latest
+
+
+class _JournalSnapshot(io.RawIOBase):
+    """Stream and hash the prefix present when a run log is opened."""
+
+    def __init__(self, stream):
+        super().__init__()
+        self.stream = stream
+        self.remaining = os.fstat(stream.fileno()).st_size
+        self.digest = hashlib.sha256()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if not self.remaining or not buffer:
+            return 0
+        chunk = memoryview(buffer)[:self.remaining]
+        size = self.stream.readinto(chunk)
+        if not size:
+            raise ValueError("Run log was truncated while scoring")
+        self.digest.update(chunk[:size])
+        self.remaining -= size
+        return size
+
+
+def _read_scores(path: Path, requests: dict[str, dict], identity: dict,
+                 request_hashes: dict[str, str]) -> tuple[dict[str, dict], str]:
+    def retain(event):
+        summary = {key: event[key] for key in ("status", "attempt")}
+        summary["fatal"] = bool(event.get("fatal"))
+        if event["status"] == "ok":
+            predictions, identities = _verify_predictions({event["id"]: event}, requests, identity)
+            summary["prediction"] = predictions[0]
+            if identities:
+                summary["service_identity"] = identities[0]
+        return summary
+
+    with path.open("rb") as stream:
+        snapshot = _JournalSnapshot(stream)
+        with io.TextIOWrapper(io.BufferedReader(snapshot), encoding="utf-8") as text:
+            latest = _index_events(
+                _jsonl_rows(text, path), set(requests), request_hashes, retain=retain,
+            )
+    return latest, snapshot.digest.hexdigest()
 
 
 def _read_resume_log(stream, path: Path, request_hashes: dict[str, str]):
@@ -338,16 +384,10 @@ def _score_run(assets: dict, run_dir: Path, write: bool) -> dict:
     _validate_limit(limit, len(assets["inputs"]))
     requests = {row["id"]: row for row in assets["inputs"][:limit]}
     request_hashes = {iid: json_hash(request) for iid, request in requests.items()}
-    if write:
-        latest = latest_events(results_path, set(requests), request_hashes=request_hashes)
-        results_sha256 = sha256(results_path)
-    else:
-        # Hash the exact read-only snapshot even if another process appends later.
-        results_bytes = results_path.read_bytes()
-        with io.StringIO(results_bytes.decode("utf-8"), newline=None) as snapshot:
-            latest = _index_events(_jsonl_rows(snapshot, results_path), set(requests), request_hashes)
-        results_sha256 = hashlib.sha256(results_bytes).hexdigest()
-    predictions, service_identities = _verify_predictions(latest, requests, metadata["identity"])
+    latest, results_sha256 = _read_scores(results_path, requests, metadata["identity"], request_hashes)
+    predictions = [event["prediction"] for event in latest.values() if event["status"] == "ok"]
+    service_identities = [event["service_identity"] for event in latest.values() if "service_identity" in event]
+    _validate_service_identities(service_identities)
     tasks = assets["tasks"]
     overall = score_predictions(tasks, predictions)
     by_subset = {}
@@ -417,6 +457,10 @@ def _verify_predictions(latest: dict[str, dict], requests: dict[str, dict],
             if event.get("prediction") != prediction:
                 raise ValueError(f"Saved prediction differs from raw response for {iid}")
             predictions.append(prediction)
+    _validate_service_identities(service_identities)
+    return predictions, service_identities
+
+
+def _validate_service_identities(service_identities: list[dict]) -> None:
     if len({json_hash(value) for value in service_identities}) > 1:
         raise ValueError("HTTP results contain multiple service identities")
-    return predictions, service_identities
